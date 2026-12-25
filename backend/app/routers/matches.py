@@ -15,8 +15,8 @@ from app.models.match import Match
 from app.models.user import User
 from app.routers.ws import serialize_ball
 from app.services.cricket_engine import compute_scorecard
+from app.services.events import on_ball_persisted
 from app.services.simulator import create_next_ball
-from app.services.ws_manager import ws_manager
 
 router = APIRouter(prefix="/matches", tags=["matches"])
 
@@ -164,13 +164,5 @@ async def simulate_ball(
             detail=str(exc),
         ) from None
 
-    ball_payload = serialize_ball(ball)
-    balls_result = await db.execute(
-        select(Ball)
-        .where(Ball.match_id == match_id)
-        .order_by(Ball.seq.asc())
-    )
-    scorecard = compute_scorecard(list(balls_result.scalars().all()))
-    await ws_manager.broadcast_ball(match_id, {**ball_payload, "scorecard": scorecard})
-
+    ball_payload = await on_ball_persisted(db, ball)
     return BallOut.model_validate(ball_payload)
