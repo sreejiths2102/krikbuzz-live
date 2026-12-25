@@ -14,6 +14,8 @@ from app.core.config import DEFAULT_DEV_JWT_SECRET, settings
 from app.db.seed import DEMO_MATCH_ID, seed_db
 from app.db.session import AsyncSessionLocal, engine, init_db
 from app.models.ball import Ball
+from app.routers.ask import router as ask_router
+from app.routers.chat import router as chat_router
 from app.routers.matches import router as matches_router
 from app.routers.predictions import router as predictions_router
 from app.routers.ws import router as ws_router
@@ -78,4 +80,6 @@ app.include_router(health_router, prefix="/api")
 app.include_router(auth_router, prefix="/api")
 app.include_router(matches_router, prefix="/api")
 app.include_router(predictions_router, prefix="/api")
+app.include_router(chat_router, prefix="/api")
+app.include_router(ask_router, prefix="/api")
 app.include_router(ws_router)
