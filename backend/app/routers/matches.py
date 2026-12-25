@@ -13,15 +13,16 @@ from app.db.session import get_db
 from app.models.ball import Ball
 from app.models.match import Match
 from app.models.user import User
+from app.routers.ws import serialize_ball
 from app.services.cricket_engine import compute_scorecard
 from app.services.simulator import create_next_ball
+from app.services.ws_manager import ws_manager
 
 router = APIRouter(prefix="/matches", tags=["matches"])
 
 
 class BallOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
+    type: str = "ball"
     id: int
     match_id: str
     seq: int
@@ -37,7 +38,7 @@ class BallOut(BaseModel):
     is_wicket: bool
     wicket_kind: str | None = None
     commentary: str | None = None
-    created_at: datetime
+    created_at: str | None = None
 
 
 class BallsResponse(BaseModel):
@@ -131,7 +132,7 @@ async def get_match_balls(
         .where(Ball.match_id == match_id, Ball.seq > since)
         .order_by(Ball.seq.asc())
     )
-    balls = [BallOut.model_validate(ball) for ball in result.scalars().all()]
+    balls = [BallOut.model_validate(serialize_ball(ball)) for ball in result.scalars().all()]
     return BallsResponse(balls=balls)
 
 
@@ -163,4 +164,13 @@ async def simulate_ball(
             detail=str(exc),
         ) from None
 
-    return BallOut.model_validate(ball)
+    ball_payload = serialize_ball(ball)
+    balls_result = await db.execute(
+        select(Ball)
+        .where(Ball.match_id == match_id)
+        .order_by(Ball.seq.asc())
+    )
+    scorecard = compute_scorecard(list(balls_result.scalars().all()))
+    await ws_manager.broadcast_ball(match_id, {**ball_payload, "scorecard": scorecard})
+
+    return BallOut.model_validate(ball_payload)
