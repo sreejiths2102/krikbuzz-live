@@ -19,6 +19,10 @@ _WIDE_TYPES = frozenset({"wide"})
 _NOBALL_TYPES = frozenset({"noball", "no_ball", "no-ball"})
 
 _REFUSAL_MESSAGE = "I don't have enough data from this match to answer that."
+_UNAVAILABLE_MESSAGE = (
+    "The AI assistant is temporarily unavailable or rate-limited. "
+    "Please try again in a moment."
+)
 
 _PLACEHOLDER_KEYS = frozenset({"", "your-llm-api-key-here", "changeme", "none"})
 
@@ -435,7 +439,7 @@ async def moderate_chat(text: str) -> tuple[bool, str]:
 
 
 def _fallback_commentary(single_ball: Mapping[str, Any]) -> str:
-    over = single_ball.get("over", 1)
+    over = max(0, int(single_ball.get("over") or 1) - 1)
     ball = single_ball.get("ball", 1)
     batter = single_ball.get("batter") or "The batter"
     bowler = single_ball.get("bowler") or "the bowler"
@@ -540,5 +544,5 @@ async def answer_match_question(question: str, stats_snapshot: dict[str, Any]) -
         timeout=10.0,
     )
     if not raw:
-        return _REFUSAL_MESSAGE
+        return _UNAVAILABLE_MESSAGE
     return raw.strip()
