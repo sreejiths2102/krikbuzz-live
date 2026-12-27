@@ -39,6 +39,7 @@ class MatchEventBus:
         self._redis: Any | None = None
         self._pubsub: Any | None = None
         self._subscriber_task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
 
     @property
     def is_redis_active(self) -> bool:
@@ -54,39 +55,26 @@ class MatchEventBus:
         if inspect.isawaitable(result):
             await result
 
-    async def start(self) -> None:
-        """Connect to Redis and start the background subscriber if `redis_url` is set."""
-        if not self.redis_url:
-            logger.info("MatchEventBus running in-memory (REDIS_URL not configured).")
-            return
-        if self._subscriber_task is not None and not self._subscriber_task.done():
-            return
-
+    async def _connect_and_subscribe(self) -> Any:
         import redis.asyncio as aioredis
 
-        self._redis = aioredis.from_url(self.redis_url, decode_responses=True)
-        await self._redis.ping()
-
-        self._pubsub = self._redis.pubsub()
-        await self._pubsub.psubscribe(CHANNEL_PATTERN)
-
-        self._subscriber_task = asyncio.create_task(
-            self._listen_loop(),
-            name="redis-match-pubsub",
+        assert self.redis_url is not None
+        client = aioredis.from_url(
+            self.redis_url,
+            decode_responses=True,
+            health_check_interval=30,
+            retry_on_timeout=True,
         )
-        logger.info("MatchEventBus connected to Redis Pub/Sub (%s).", CHANNEL_PATTERN)
+        await client.ping()
 
-    async def stop(self) -> None:
-        """Stop the background subscriber and close Redis connections cleanly."""
-        task = self._subscriber_task
-        self._subscriber_task = None
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        pubsub = client.pubsub()
+        await pubsub.psubscribe(CHANNEL_PATTERN)
 
+        self._redis = client
+        self._pubsub = pubsub
+        return pubsub
+
+    async def _close_clients(self) -> None:
         pubsub = self._pubsub
         self._pubsub = None
         if pubsub is not None:
@@ -107,6 +95,37 @@ class MatchEventBus:
             except Exception:
                 pass
 
+    async def start(self) -> None:
+        """Connect to Redis (including TLS `rediss://`) and start subscriber with auto-reconnect."""
+        if not self.redis_url:
+            logger.info("MatchEventBus running in-memory (REDIS_URL not configured).")
+            return
+        if self._subscriber_task is not None and not self._subscriber_task.done():
+            return
+
+        self._stop_event.clear()
+        await self._connect_and_subscribe()
+
+        self._subscriber_task = asyncio.create_task(
+            self._listen_loop(),
+            name="redis-match-pubsub",
+        )
+        logger.info("MatchEventBus connected to Redis Pub/Sub (%s).", CHANNEL_PATTERN)
+
+    async def stop(self) -> None:
+        """Stop the background subscriber and close Redis connections cleanly."""
+        self._stop_event.set()
+        task = self._subscriber_task
+        self._subscriber_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        await self._close_clients()
+
     async def publish(self, match_id: str, payload: dict[str, Any]) -> None:
         """Publish an event to Redis (if active) or dispatch locally in memory."""
         if self._redis is not None:
@@ -115,39 +134,63 @@ class MatchEventBus:
         await self._dispatch(match_id, payload)
 
     async def _listen_loop(self) -> None:
-        assert self._pubsub is not None
+        backoff = 1.0
         try:
-            async for message in self._pubsub.listen():
-                if not message or message.get("type") != "pmessage":
-                    continue
-
-                raw_channel = message.get("channel", "")
-                channel = (
-                    raw_channel.decode("utf-8")
-                    if isinstance(raw_channel, (bytes, bytearray))
-                    else str(raw_channel)
-                )
-                if not channel.startswith(CHANNEL_PREFIX):
-                    continue
-                match_id = channel[len(CHANNEL_PREFIX) :]
-
-                raw_data = message.get("data")
-                if isinstance(raw_data, (bytes, bytearray)):
-                    raw_data = raw_data.decode("utf-8")
+            while not self._stop_event.is_set():
                 try:
-                    payload = json.loads(raw_data)
-                except (TypeError, json.JSONDecodeError):
-                    logger.warning("Ignoring invalid JSON pub/sub message on %s", channel)
-                    continue
+                    pubsub = self._pubsub
+                    if pubsub is None:
+                        pubsub = await self._connect_and_subscribe()
+                        logger.info("MatchEventBus reconnected to Redis Pub/Sub.")
+                    backoff = 1.0
 
-                if isinstance(payload, dict):
-                    try:
-                        await self._dispatch(match_id, payload)
-                    except Exception:
-                        logger.exception(
-                            "Failed dispatching pub/sub event for match '%s'", match_id
+                    async for message in pubsub.listen():
+                        if self._stop_event.is_set():
+                            return
+                        if not message or message.get("type") != "pmessage":
+                            continue
+
+                        raw_channel = message.get("channel", "")
+                        channel = (
+                            raw_channel.decode("utf-8")
+                            if isinstance(raw_channel, (bytes, bytearray))
+                            else str(raw_channel)
                         )
+                        if not channel.startswith(CHANNEL_PREFIX):
+                            continue
+                        match_id = channel[len(CHANNEL_PREFIX) :]
+
+                        raw_data = message.get("data")
+                        if isinstance(raw_data, (bytes, bytearray)):
+                            raw_data = raw_data.decode("utf-8")
+                        try:
+                            payload = json.loads(raw_data)
+                        except (TypeError, json.JSONDecodeError):
+                            logger.warning("Ignoring invalid JSON pub/sub message on %s", channel)
+                            continue
+
+                        if isinstance(payload, dict):
+                            try:
+                                await self._dispatch(match_id, payload)
+                            except Exception:
+                                logger.exception(
+                                    "Failed dispatching pub/sub event for match '%s'", match_id
+                                )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    if self._stop_event.is_set():
+                        return
+                    logger.warning(
+                        "Redis Pub/Sub connection dropped; reconnecting in %.1fs...",
+                        backoff,
+                    )
+                    await self._close_clients()
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
+                        return
+                    except TimeoutError:
+                        pass
+                    backoff = min(10.0, backoff * 2.0)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.exception("Redis Pub/Sub subscriber loop terminated unexpectedly")

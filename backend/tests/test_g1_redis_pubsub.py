@@ -100,7 +100,7 @@ async def test_two_instances_fan_out_under_1s_via_pubsub_broker(monkeypatch) -> 
 
     class _FakeRedisModule:
         @staticmethod
-        def from_url(_url: str, decode_responses: bool = True) -> _FakeRedisBroker:
+        def from_url(_url: str, **_kwargs: Any) -> _FakeRedisBroker:
             return broker
 
     import redis.asyncio as real_aioredis

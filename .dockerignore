@@ -1,0 +1,28 @@
+# Git & VCS
+.git
+.gitignore
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Python artifacts & virtualenv
+backend/.venv
+backend/.pytest_cache
+backend/__pycache__
+**/__pycache__
+**/*.py[cod]
+backend/tests
+
+# Node / Vite artifacts
+frontend/node_modules
+frontend/dist
+frontend/.vite
+
+# Docs / Editor / OS
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+*.log

@@ -4,9 +4,12 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.routes.auth import router as auth_router
 from app.api.routes.health import router as health_router
@@ -121,3 +124,76 @@ app.include_router(predictions_router, prefix="/api")
 app.include_router(chat_router, prefix="/api")
 app.include_router(ask_router, prefix="/api")
 app.include_router(ws_router)
+
+
+def _find_static_dir() -> Path | None:
+    """Locate built frontend assets directory (`/app/static` in Docker or repo-local)."""
+    here = Path(__file__).resolve()
+    candidates = (
+        here.parents[1] / "static",
+        here.parents[2] / "static",
+    )
+    for candidate in candidates:
+        if candidate.is_dir() and (candidate / "index.html").is_file():
+            return candidate.resolve()
+    return None
+
+
+def _mount_spa(fastapi_app: FastAPI) -> None:
+    """Mount Vite `/assets`, root PWA files, and SPA `index.html` fallback if built."""
+    static_dir = _find_static_dir()
+    if static_dir is None:
+        return
+
+    assets_dir = static_dir / "assets"
+    if assets_dir.is_dir():
+        fastapi_app.mount(
+            "/assets",
+            StaticFiles(directory=str(assets_dir)),
+            name="frontend-assets",
+        )
+
+    pwa_files: dict[str, tuple[str, dict[str, str]]] = {
+        "manifest.webmanifest": ("application/manifest+json", {}),
+        "sw.js": (
+            "application/javascript",
+            {"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"},
+        ),
+        "icon.svg": ("image/svg+xml", {}),
+    }
+
+    for filename, (media_type, headers) in pwa_files.items():
+        file_path = static_dir / filename
+        if not file_path.is_file():
+            continue
+
+        def _make_handler(target: Path, mtype: str, hdrs: dict[str, str]):
+            async def _serve_pwa_file() -> FileResponse:
+                return FileResponse(path=str(target), media_type=mtype, headers=hdrs)
+
+            return _serve_pwa_file
+
+        fastapi_app.add_api_route(
+            f"/{filename}",
+            _make_handler(file_path, media_type, headers),
+            methods=["GET"],
+            include_in_schema=False,
+        )
+
+    index_file = static_dir / "index.html"
+
+    @fastapi_app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str) -> FileResponse:
+        # Never swallow API or WebSocket routes with the SPA fallback.
+        if full_path == "api" or full_path.startswith("api/") or full_path == "ws":
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        if full_path:
+            candidate = (static_dir / full_path).resolve()
+            if candidate.is_relative_to(static_dir) and candidate.is_file():
+                return FileResponse(path=str(candidate))
+
+        return FileResponse(path=str(index_file))
+
+
+_mount_spa(app)

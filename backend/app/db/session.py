@@ -1,6 +1,8 @@
 """Async SQLAlchemy engine and session management."""
 
 from collections.abc import AsyncGenerator
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -8,9 +10,57 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.config import settings
 from app.db.base import Base
 
+_SSL_REQUIRED_VALUES = frozenset({"require", "verify-ca", "verify-full", "true", "1"})
+
+
+def normalize_database_url(raw_url: str) -> tuple[str, dict[str, Any]]:
+    """Normalize Postgres URLs for asyncpg and map Neon SSL query params cleanly."""
+    url = (raw_url or "").strip()
+    connect_args: dict[str, Any] = {}
+
+    if url.startswith("postgres://"):
+        url = f"postgresql+asyncpg://{url[len('postgres://'):]}"
+    elif url.startswith("postgresql://"):
+        url = f"postgresql+asyncpg://{url[len('postgresql://'):]}"
+
+    if not url.startswith("postgresql+asyncpg://"):
+        return url, connect_args
+
+    parts = urlsplit(url)
+    query_items = parse_qsl(parts.query, keep_blank_values=True)
+    cleaned_items: list[tuple[str, str]] = []
+    require_ssl = False
+
+    for key, value in query_items:
+        lower_key = key.lower()
+        lower_val = value.strip().lower()
+        if lower_key in {"sslmode", "ssl"}:
+            if lower_val in _SSL_REQUIRED_VALUES:
+                require_ssl = True
+            elif lower_val in {"disable", "false", "0"}:
+                connect_args["ssl"] = False
+            continue
+        if lower_key == "channel_binding":
+            # asyncpg does not accept libpq's channel_binding kwarg in query strings.
+            continue
+        cleaned_items.append((key, value))
+
+    if require_ssl:
+        connect_args["ssl"] = True
+
+    normalized = urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urlencode(cleaned_items), parts.fragment)
+    )
+    return normalized, connect_args
+
+
+_DATABASE_URL, _CONNECT_ARGS = normalize_database_url(settings.database_url)
+
 engine = create_async_engine(
-    settings.database_url,
+    _DATABASE_URL,
+    connect_args=_CONNECT_ARGS,
     pool_pre_ping=True,
+    pool_recycle=300,
 )
 
 AsyncSessionLocal = async_sessionmaker(

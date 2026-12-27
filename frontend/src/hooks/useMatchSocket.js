@@ -11,6 +11,7 @@ const OFFLINE_CACHE_PREFIX = 'krikbuzz_offline_cache_'
 const OFFLINE_RECENT_BALLS_LIMIT = 12
 const MIN_BACKOFF_MS = 1000
 const MAX_BACKOFF_MS = 10000
+const WS_PING_INTERVAL_MS = 25000
 
 function getLastSeqKey(matchId) {
   return `${LAST_SEQ_PREFIX}${matchId}`
@@ -75,12 +76,20 @@ function writeStoredSeq(matchId, seq) {
 
 function buildWsUrl(matchId, since) {
   const safeSince = Number.isFinite(since) && since >= 0 ? Math.trunc(since) : 0
-  const envWsBase = (import.meta.env?.VITE_WS_BASE_URL || '').replace(/\/+$/, '')
+  const envWsBase = (
+    import.meta.env?.VITE_WS_URL ||
+    import.meta.env?.VITE_WS_BASE_URL ||
+    ''
+  ).replace(/\/+$/, '')
   if (envWsBase) {
     return `${envWsBase}/ws?matchId=${encodeURIComponent(matchId)}&since=${safeSince}`
   }
 
-  const envApiBase = (import.meta.env?.VITE_API_BASE_URL || '').replace(/\/+$/, '')
+  const envApiBase = (
+    import.meta.env?.VITE_API_URL ||
+    import.meta.env?.VITE_API_BASE_URL ||
+    ''
+  ).replace(/\/+$/, '')
   if (envApiBase) {
     try {
       const parsed = new URL(envApiBase)
@@ -153,6 +162,7 @@ export function useMatchSocket(matchId, matchStatus = null) {
   const lastSeqRef = useRef(0)
   const pendingCommentaryRef = useRef(new Map())
   const wsRef = useRef(null)
+  const pingTimerRef = useRef(null)
   const reconnectTimerRef = useRef(null)
   const retryAttemptRef = useRef(0)
   const disposedRef = useRef(false)
@@ -230,7 +240,28 @@ export function useMatchSocket(matchId, matchStatus = null) {
       }
     }
 
+    const clearPingTimer = () => {
+      if (pingTimerRef.current !== null) {
+        window.clearInterval(pingTimerRef.current)
+        pingTimerRef.current = null
+      }
+    }
+
+    const startPingTimer = (socket) => {
+      clearPingTimer()
+      pingTimerRef.current = window.setInterval(() => {
+        if (wsRef.current === socket && socket.readyState === WebSocket.OPEN) {
+          try {
+            socket.send(JSON.stringify({ type: 'ping' }))
+          } catch {
+            // onclose will trigger reconnect if connection died.
+          }
+        }
+      }, WS_PING_INTERVAL_MS)
+    }
+
     const closeSocket = () => {
+      clearPingTimer()
       const socket = wsRef.current
       wsRef.current = null
       if (socket) {
@@ -374,6 +405,7 @@ export function useMatchSocket(matchId, matchStatus = null) {
         retryAttemptRef.current = 0
         setIsUsingCache(false)
         setConnectionStatus('live')
+        startPingTimer(socket)
       }
 
       socket.onmessage = (event) => {
@@ -387,6 +419,7 @@ export function useMatchSocket(matchId, matchStatus = null) {
 
       socket.onclose = () => {
         if (disposedRef.current || wsRef.current !== socket) return
+        clearPingTimer()
         wsRef.current = null
         scheduleReconnect()
       }
