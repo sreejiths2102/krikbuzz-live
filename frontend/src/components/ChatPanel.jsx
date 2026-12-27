@@ -8,6 +8,24 @@ function formatTimestamp(isoString) {
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
 
+function SendIcon({ className = 'h-4 w-4' }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="m22 2-7 20-4-9-9-4Z" />
+      <path d="M22 2 11 13" />
+    </svg>
+  )
+}
+
 export default function ChatPanel({
   matchId,
   messages = [],
@@ -83,18 +101,18 @@ export default function ChatPanel({
   return (
     <section
       aria-labelledby="chat-heading"
-      className="flex flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/90 shadow-lg shadow-black/20"
+      className="kb-card flex flex-col overflow-hidden"
     >
-      <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+      <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5">
         <div>
-          <h2 id="chat-heading" className="text-base font-bold text-white">
+          <h2 id="chat-heading" className="text-base font-extrabold text-[#0F172A]">
             Fan Chat
           </h2>
-          <p className="text-[11px] text-slate-400">
+          <p className="text-[11px] font-medium text-[#64748B]">
             AI-moderated live room · max 5 msgs / 10s
           </p>
         </div>
-        <span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-0.5 font-mono text-[11px] text-slate-300 tabular-nums">
+        <span className="tabular-score rounded-full bg-[#DFF6EC] px-2.5 py-0.5 text-xs font-bold text-[#065F46]">
           {messages.length}
         </span>
       </div>
@@ -104,12 +122,12 @@ export default function ChatPanel({
         role="log"
         aria-live="polite"
         aria-label="Fan chat messages"
-        className="max-h-[52vh] min-h-[240px] flex-1 space-y-2.5 overflow-y-auto px-3 py-3 sm:px-4"
+        className="max-h-[48vh] min-h-[240px] flex-1 space-y-2.5 overflow-y-auto bg-[#F4F7FA] px-3.5 py-3.5 sm:px-4"
       >
         {messages.length === 0 ? (
-          <div className="flex h-full min-h-[180px] flex-col items-center justify-center rounded-xl border border-dashed border-slate-700 bg-slate-950/50 px-4 py-8 text-center">
-            <p className="text-sm font-medium text-slate-200">No messages yet</p>
-            <p className="mt-1 text-xs text-slate-400">
+          <div className="flex h-full min-h-[180px] flex-col items-center justify-center rounded-2xl bg-white/90 px-4 py-8 text-center">
+            <p className="text-sm font-bold text-[#0F172A]">No messages yet</p>
+            <p className="mt-1 text-xs text-[#64748B]">
               Start the chatter — cheer a boundary or call the next wicket!
             </p>
           </div>
@@ -119,28 +137,40 @@ export default function ChatPanel({
             return (
               <div
                 key={msg.id}
-                className={`rounded-xl border px-3 py-2 ${
-                  isMine
-                    ? 'ml-6 border-emerald-500/30 bg-emerald-500/10'
-                    : 'mr-6 border-slate-800 bg-slate-950/80'
-                }`}
+                className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
               >
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className={`truncate text-xs font-semibold ${isMine ? 'text-emerald-300' : 'text-sky-300'}`}>
-                    {msg.user_name || 'Fan'}
-                    {isMine && (
-                      <span className="ml-1.5 text-[10px] font-bold text-emerald-400/90 uppercase">
-                        You
-                      </span>
-                    )}
-                  </span>
-                  <span className="shrink-0 font-mono text-[10px] text-slate-500 tabular-nums">
-                    {formatTimestamp(msg.created_at)}
-                  </span>
+                <div
+                  className={`max-w-[88%] px-3.5 py-2.5 shadow-sm ${
+                    isMine
+                      ? 'rounded-2xl rounded-br-md bg-[#0A5C40] text-white'
+                      : 'rounded-2xl rounded-bl-md border border-slate-200/70 bg-white text-[#0F172A]'
+                  }`}
+                >
+                  <div className="flex items-baseline justify-between gap-3">
+                    <span
+                      className={`truncate text-[11px] font-bold ${
+                        isMine ? 'text-[#DFF6EC]' : 'text-[#0A5C40]'
+                      }`}
+                    >
+                      {msg.user_name || 'Fan'}
+                      {isMine && (
+                        <span className="ml-1.5 inline-flex items-center rounded-full bg-white/20 px-1.5 py-0.5 text-[9px] font-extrabold tracking-wide uppercase">
+                          You
+                        </span>
+                      )}
+                    </span>
+                    <span
+                      className={`tabular-score shrink-0 text-[10px] font-medium ${
+                        isMine ? 'text-emerald-200' : 'text-[#94A3B8]'
+                      }`}
+                    >
+                      {formatTimestamp(msg.created_at)}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 break-words text-xs leading-relaxed sm:text-sm">
+                    {msg.text}
+                  </p>
                 </div>
-                <p className="mt-1 break-words text-xs leading-relaxed text-slate-100 sm:text-sm">
-                  {msg.text}
-                </p>
               </div>
             )
           })
@@ -152,28 +182,28 @@ export default function ChatPanel({
       {errorState && (
         <div
           role="alert"
-          className={`mx-3 mb-2 rounded-lg border px-3 py-2 text-xs font-medium sm:mx-4 ${
+          className={`mx-3.5 mb-2 mt-2 rounded-2xl px-3.5 py-2.5 text-xs font-semibold ${
             errorState.kind === 'ratelimit'
-              ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
-              : 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+              ? 'bg-amber-50 text-amber-800 ring-1 ring-amber-200'
+              : 'bg-rose-50 text-rose-700 ring-1 ring-rose-200'
           }`}
         >
           {errorState.text}
           {errorState.kind === 'moderation' && (
-            <span className="mt-0.5 block font-normal text-rose-200/80">
+            <span className="mt-0.5 block font-normal text-rose-600">
               Edit your message below and try again.
             </span>
           )}
         </div>
       )}
 
-      {/* Sticky bottom composer */}
-      <div className="sticky bottom-0 border-t border-slate-800 bg-slate-950/95 p-3 backdrop-blur">
+      {/* Composer */}
+      <div className="border-t border-slate-100 bg-white p-3">
         {!user ? (
           <button
             type="button"
             onClick={onOpenAuth}
-            className="w-full rounded-xl bg-emerald-500 py-2.5 text-sm font-bold text-slate-950 transition hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+            className="kb-btn-primary w-full py-2.5 text-sm shadow-[0_6px_16px_rgba(10,92,64,0.28)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0A5C40]"
           >
             Log in to chat
           </button>
@@ -194,18 +224,19 @@ export default function ChatPanel({
                 }
               }}
               placeholder="Say something about the match..."
-              className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2.5 text-sm text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+              className="min-w-0 flex-1 rounded-full border border-slate-200 bg-[#F4F7FA] px-4 py-2.5 text-sm text-[#0F172A] placeholder-[#94A3B8] transition focus:border-[#0A5C40] focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
             />
             <button
               type="submit"
+              aria-label={cooldownSeconds > 0 ? `Rate limited, retry in ${cooldownSeconds} seconds` : 'Send'}
               disabled={sending || cooldownSeconds > 0 || !text.trim()}
-              className="shrink-0 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-slate-950 transition hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#0A5C40] text-white shadow-[0_6px_14px_rgba(10,92,64,0.28)] transition hover:bg-[#064E3B] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0A5C40] disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400 disabled:shadow-none"
             >
-              {cooldownSeconds > 0
-                ? `${cooldownSeconds}s`
-                : sending
-                  ? '...'
-                  : 'Send'}
+              {cooldownSeconds > 0 ? (
+                <span className="tabular-score text-xs font-bold">{cooldownSeconds}s</span>
+              ) : (
+                <SendIcon />
+              )}
             </button>
           </form>
         )}

@@ -1,8 +1,9 @@
 """Match ORM model."""
 
 from datetime import datetime, timezone
+from typing import Any
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Integer, String
+from sqlalchemy import JSON, Boolean, CheckConstraint, DateTime, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -21,6 +22,22 @@ class Match(Base):
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     team_a: Mapped[str] = mapped_column(String(100), nullable=False)
     team_b: Mapped[str] = mapped_column(String(100), nullable=False)
+    team_a_code: Mapped[str] = mapped_column(
+        String(8), nullable=False, default="", server_default=""
+    )
+    team_b_code: Mapped[str] = mapped_column(
+        String(8), nullable=False, default="", server_default=""
+    )
+    series_name: Mapped[str] = mapped_column(
+        String(200), nullable=False, default="", server_default=""
+    )
+    venue: Mapped[str] = mapped_column(
+        String(200), nullable=False, default="", server_default=""
+    )
+    match_date: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    result_summary: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    final_scorecard: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    innings_summaries: Mapped[dict[str, list[str]] | None] = mapped_column(JSON, nullable=True)
     overs_per_innings: Mapped[int] = mapped_column(Integer, nullable=False, default=20)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="live")
     current_innings: Mapped[int] = mapped_column(Integer, nullable=False, default=1)

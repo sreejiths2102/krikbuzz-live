@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     llm_model: str = ""
     llm_base_url: str = ""
     disable_ai_commentary: bool = False
+    redis_url: str | None = None
     cors_origins: str = "http://localhost:5173"
 
     # Seeded admin account (override via env in production)

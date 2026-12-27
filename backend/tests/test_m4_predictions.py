@@ -4,7 +4,9 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.models.match import Match
 from app.services.scoring import calculate_points, runs_to_bucket, score_completed_over
+from app.services.ws_manager import ws_manager
 
 
 async def _login_admin(client: httpx.AsyncClient) -> dict[str, str]:
@@ -176,3 +178,91 @@ async def test_three_fans_scored_after_over_with_wide_and_idempotent_rescore(
     lb_resp_2 = await client.get("/api/matches/demo/leaderboard")
     assert lb_resp_2.status_code == 200
     assert lb_resp_2.json() == lb
+
+
+async def test_my_predictions_ws_leaderboard_and_mid_over_chase_scoring(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    admin_headers = await _login_admin(client)
+    fan_headers, fan_user = await _signup_fan(client, "chase@example.com", "Chase Fan")
+
+    # Configure demo as a 1-over match so innings 1 finishes quickly and innings 2 can chase mid-over.
+    demo = await db_session.get(Match, "demo")
+    assert demo is not None
+    demo.overs_per_innings = 1
+    await db_session.commit()
+
+    # Predict innings 1 over 1 -> "0-5" (actual will be 4 runs -> 10 pts)
+    p1 = await client.post(
+        "/api/matches/demo/predictions",
+        headers=fan_headers,
+        json={"innings": 1, "over": 1, "bucket": "0-5"},
+    )
+    assert p1.status_code == 201, p1.text
+
+    # Before over 1 finishes, /predictions/me shows pending (points=None).
+    me_before = await client.get("/api/matches/demo/predictions/me", headers=fan_headers)
+    assert me_before.status_code == 200
+    assert len(me_before.json()) == 1
+    assert me_before.json()[0]["points"] is None
+
+    ws_session = ws_manager.register("demo", object())
+    try:
+        # Complete innings 1 over 1 with 4 runs (bucket "0-5").
+        for runs in (1, 1, 1, 1, 0, 0):
+            resp = await client.post(
+                "/api/matches/demo/simulate",
+                headers=admin_headers,
+                json={"runs_bat": runs},
+            )
+            assert resp.status_code == 201, resp.text
+
+        events_inn1 = []
+        while not ws_session.queue.empty():
+            events_inn1.append(ws_session.queue.get_nowait())
+        lb_events_1 = [e for e in events_inn1 if e.get("type") == "leaderboard"]
+        assert lb_events_1, "Expected leaderboard WebSocket broadcast after innings 1 over 1"
+        assert lb_events_1[-1]["leaderboard"] == [
+            {"user_id": fan_user["id"], "name": "Chase Fan", "points": 10}
+        ]
+
+        # Predict innings 2 over 1 -> "6-10" (chase ends on ball 1 with a SIX -> 6 runs -> 10 pts)
+        p2 = await client.post(
+            "/api/matches/demo/predictions",
+            headers=fan_headers,
+            json={"innings": 2, "over": 1, "bucket": "6-10"},
+        )
+        assert p2.status_code == 201, p2.text
+
+        # Chase finishes mid-over on ball 1 with 6 runs (target was 5).
+        chase_ball = await client.post(
+            "/api/matches/demo/simulate",
+            headers=admin_headers,
+            json={"innings": 2, "over": 1, "ball_in_over": 1, "runs_bat": 6},
+        )
+        assert chase_ball.status_code == 201, chase_ball.text
+
+        events_inn2 = []
+        while not ws_session.queue.empty():
+            events_inn2.append(ws_session.queue.get_nowait())
+        lb_events_2 = [e for e in events_inn2 if e.get("type") == "leaderboard"]
+        assert lb_events_2, "Expected leaderboard broadcast when mid-over chase completes"
+        assert lb_events_2[-1]["leaderboard"] == [
+            {"user_id": fan_user["id"], "name": "Chase Fan", "points": 20}
+        ]
+
+        me_after = await client.get("/api/matches/demo/predictions/me", headers=fan_headers)
+        assert me_after.status_code == 200
+        assert [(p["innings"], p["over"], p["points"]) for p in me_after.json()] == [
+            (2, 1, 10),
+            (1, 1, 10),
+        ]
+
+        lb_final = await client.get("/api/matches/demo/leaderboard")
+        assert lb_final.status_code == 200
+        assert lb_final.json() == [
+            {"user_id": fan_user["id"], "name": "Chase Fan", "points": 20}
+        ]
+    finally:
+        ws_manager.disconnect("demo", ws_session)

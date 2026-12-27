@@ -64,7 +64,7 @@ _ABUSE_PATTERN = re.compile(
 
 _DEFAULT_MODELS: dict[str, str] = {
     "gemini": "gemini-3.5-flash-lite",
-    "groq": "llama-3.1-8b-instant",
+    "groq": "openai/gpt-oss-20b",
     "openrouter": "google/gemini-3.5-flash-lite",
     "openai": "gpt-4o-mini",
 }
@@ -470,6 +470,21 @@ def _fallback_commentary(single_ball: Mapping[str, Any]) -> str:
     return f"{label}: {batter} picks up {runs} runs off {bowler}."
 
 
+def build_fallback_commentary(ball_data: Mapping[str, Any]) -> str:
+    """Public deterministic 1-line commentary template for a single delivery."""
+    single_ball = {
+        "over": ball_data.get("over"),
+        "ball": ball_data.get("ball_in_over", ball_data.get("ball")),
+        "batter": ball_data.get("batter"),
+        "bowler": ball_data.get("bowler"),
+        "runs": int(ball_data.get("runs_bat", ball_data.get("runs", 0)) or 0),
+        "extra_type": _normalize_extra_type(ball_data.get("extra_type")),
+        "is_wicket": bool(ball_data.get("is_wicket", False)),
+        "wicket_type": ball_data.get("wicket_kind", ball_data.get("wicket_type")),
+    }
+    return _fallback_commentary(single_ball)
+
+
 async def generate_ball_commentary(ball_data: dict[str, Any]) -> str:
     """Generate one grounded commentary sentence strictly from a single delivery's data."""
     single_ball: dict[str, Any] = {
@@ -514,6 +529,152 @@ async def generate_ball_commentary(ball_data: dict[str, Any]) -> str:
     return first_sentence or _fallback_commentary(single_ball)
 
 
+def _fallback_answer_from_snapshot(
+    question: str,
+    stats_snapshot: Mapping[str, Any],
+) -> str | None:
+    """Answer common factual match questions strictly from `stats_snapshot` when LLM is unavailable."""
+    q = (question or "").strip().lower()
+    if not q:
+        return None
+
+    # Clearly out-of-scope topics must always refuse.
+    if any(word in q for word in ("weather", "rain", "temperature", "humidity", "pitch", "toss", "crowd", "umpire")):
+        return _REFUSAL_MESSAGE
+
+    final_card = stats_snapshot.get("final_scorecard")
+    match_info = stats_snapshot.get("match") or {}
+
+    # Collect batters & bowlers from either completed final_scorecard or live snapshot.
+    batters: list[dict[str, Any]] = []
+    bowlers: list[dict[str, Any]] = []
+    if isinstance(final_card, Mapping):
+        for inn_key in ("innings_1", "innings_2"):
+            inn = final_card.get(inn_key)
+            if not isinstance(inn, Mapping):
+                continue
+            team = inn.get("team", "")
+            for b in inn.get("top_batters") or []:
+                if isinstance(b, Mapping) and b.get("runs") is not None:
+                    batters.append({**b, "team": team})
+            for bw in inn.get("top_bowlers") or []:
+                if isinstance(bw, Mapping) and bw.get("wickets") is not None:
+                    bowlers.append({**bw, "team": team})
+    else:
+        for b in stats_snapshot.get("top_batters") or []:
+            if isinstance(b, Mapping):
+                batters.append(dict(b))
+        for bw in stats_snapshot.get("top_bowlers") or []:
+            if isinstance(bw, Mapping):
+                bowlers.append(dict(bw))
+
+    # Player of the match
+    if "player of the match" in q or "potm" in q or "man of the match" in q:
+        potm = final_card.get("player_of_the_match") if isinstance(final_card, Mapping) else None
+        if potm:
+            return f"Player of the Match was {potm}."
+        return _REFUSAL_MESSAGE
+
+    # Top scorer / most runs
+    if any(
+        phrase in q
+        for phrase in ("top scorer", "highest scorer", "most runs", "who scored the most", "leading scorer", "top batter", "best batter")
+    ):
+        if not batters:
+            return _REFUSAL_MESSAGE
+        batters_sorted = sorted(batters, key=lambda b: (-int(b.get("runs") or 0), int(b.get("balls") or b.get("balls_faced") or 9999)))
+        top = batters_sorted[0]
+        balls = top.get("balls") if top.get("balls") is not None else top.get("balls_faced")
+        fours = top.get("fours")
+        sixes = top.get("sixes")
+        team_part = f" ({top['team']})" if top.get("team") else ""
+        not_out = "*" if top.get("not_out") else ""
+        parts = [f"{top['name']}{team_part} is the top scorer with {top['runs']}{not_out} runs"]
+        if balls is not None:
+            parts.append(f"off {balls} balls")
+        extras_bits = []
+        if fours is not None:
+            extras_bits.append(f"{fours} fours")
+        if sixes is not None:
+            extras_bits.append(f"{sixes} sixes")
+        sentence = " ".join(parts)
+        if extras_bits:
+            sentence += f" ({', '.join(extras_bits)})"
+        return f"{sentence}."
+
+    # Best bowling figures / most wickets
+    if any(
+        phrase in q
+        for phrase in ("best bowling", "top bowler", "most wickets", "best bowler", "bowling figures", "highest wicket")
+    ):
+        if not bowlers:
+            return _REFUSAL_MESSAGE
+        bowlers_sorted = sorted(
+            bowlers,
+            key=lambda bw: (
+                -int(bw.get("wickets") or 0),
+                int(bw.get("runs") if bw.get("runs") is not None else bw.get("runs_conceded") if bw.get("runs_conceded") is not None else 9999),
+            ),
+        )
+        top = bowlers_sorted[0]
+        runs_val = top.get("runs") if top.get("runs") is not None else top.get("runs_conceded")
+        overs_val = top.get("overs")
+        team_part = f" ({top['team']})" if top.get("team") else ""
+        if runs_val is not None:
+            detail = f"{top['wickets']}/{runs_val}"
+        else:
+            detail = f"{top['wickets']} wicket{'s' if int(top['wickets']) != 1 else ''}"
+        if overs_val:
+            detail += f" in {overs_val} overs"
+        return f"Best recorded bowling figures: {top['name']}{team_part} with {detail}."
+
+    # Runs in the last over
+    if "last over" in q or "previous over" in q:
+        over_runs = stats_snapshot.get("over_by_over_runs") or []
+        if over_runs:
+            last = over_runs[-1]
+            return (
+                f"In over {last['over']}, {last['runs']} runs were scored "
+                f"({last.get('wickets', 0)} wicket(s), {last.get('legal_balls', 0)} legal ball(s))."
+            )
+        return _REFUSAL_MESSAGE
+
+    # Match result / winner
+    if any(phrase in q for phrase in ("who won", "result", "winner", "outcome")):
+        result_summary = match_info.get("result_summary")
+        if result_summary:
+            return f"Result: {result_summary}."
+        return _REFUSAL_MESSAGE
+
+    # Score / summary
+    if any(phrase in q for phrase in ("score", "total", "run rate")):
+        if isinstance(final_card, Mapping):
+            parts = []
+            for inn_key in ("innings_1", "innings_2"):
+                inn = final_card.get(inn_key)
+                if isinstance(inn, Mapping):
+                    parts.append(f"{inn.get('team')} {inn.get('runs')}/{inn.get('wickets')} ({inn.get('overs')} ov)")
+            if parts:
+                res = f" — {match_info['result_summary']}" if match_info.get("result_summary") else ""
+                return f"Final score: {' vs '.join(parts)}{res}."
+        elif stats_snapshot.get("team_score"):
+            return (
+                f"Current score is {stats_snapshot['team_score']} in "
+                f"{stats_snapshot.get('overs', '0.0')} overs "
+                f"(run rate {float(stats_snapshot.get('run_rate', 0.0)):.2f})."
+            )
+
+    # Date / venue
+    if "venue" in q or "where" in q:
+        if match_info.get("venue"):
+            return f"This match was played at {match_info['venue']}."
+    if "date" in q or "when" in q:
+        if match_info.get("match_date"):
+            return f"This match was played on {match_info['match_date']}."
+
+    return None
+
+
 async def answer_match_question(question: str, stats_snapshot: dict[str, Any]) -> str:
     """Answer a fan's question strictly from the provided match stats snapshot JSON."""
     cleaned_question = (question or "").strip()
@@ -544,5 +705,80 @@ async def answer_match_question(question: str, stats_snapshot: dict[str, Any]) -
         timeout=10.0,
     )
     if not raw:
+        fallback = _fallback_answer_from_snapshot(cleaned_question, stats_snapshot)
+        if fallback is not None:
+            return fallback
         return _UNAVAILABLE_MESSAGE
     return raw.strip()
+
+
+def _fallback_innings_summary(stats_snapshot: Mapping[str, Any]) -> list[str]:
+    """Build exactly 3 concise, grounded highlights purely from `stats_snapshot`."""
+    score = stats_snapshot.get("team_score") or (
+        f"{stats_snapshot.get('runs', 0)}/{stats_snapshot.get('wickets', 0)}"
+    )
+    overs = stats_snapshot.get("overs", "0.0")
+    run_rate = stats_snapshot.get("run_rate", 0.0)
+    bullet_1 = f"Finished on {score} in {overs} overs (run rate {float(run_rate):.2f})."
+
+    top_batters = stats_snapshot.get("top_batters") or []
+    if top_batters:
+        top = top_batters[0]
+        bullet_2 = (
+            f"Top scorer: {top['name']} with {top['runs']} off {top['balls_faced']} balls "
+            f"({top.get('fours', 0)} fours, {top.get('sixes', 0)} sixes)."
+        )
+    else:
+        bullet_2 = "No batting scores were recorded in this innings."
+
+    top_bowlers = stats_snapshot.get("top_bowlers") or []
+    if top_bowlers:
+        bw = top_bowlers[0]
+        bullet_3 = (
+            f"Best bowling: {bw['name']} returned {bw['wickets']}/{bw['runs_conceded']} "
+            f"in {bw.get('overs', '0.0')} overs (econ {float(bw.get('economy', 0.0)):.2f})."
+        )
+    else:
+        bullet_3 = "No bowling figures were recorded in this innings."
+
+    return [bullet_1, bullet_2, bullet_3]
+
+
+async def generate_innings_summary(stats_snapshot: dict[str, Any]) -> list[str]:
+    """Generate exactly 3 concise, grounded innings highlights from `stats_snapshot`."""
+    fallback = _fallback_innings_summary(stats_snapshot)
+
+    if time.monotonic() < _commentary_backoff_until:
+        return fallback
+
+    system_prompt = (
+        "You are a factual cricket analyst summarizing a completed innings. "
+        "Given ONLY the match stats JSON, return EXACTLY 3 concise, vivid bullet highlights "
+        "covering the innings total, standout batting, and standout bowling/turning point. "
+        "Use ONLY numbers and facts present in the JSON; never invent any detail. "
+        'Respond ONLY with strict JSON: {"highlights": ["bullet 1", "bullet 2", "bullet 3"]}.'
+    )
+    user_prompt = json.dumps({"stats_snapshot": stats_snapshot})
+
+    raw = await _call_llm(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        temperature=0.2,
+        max_tokens=220,
+        json_mode=True,
+        timeout=10.0,
+    )
+    if not raw:
+        return fallback
+
+    try:
+        parsed = json.loads(_strip_code_fences(raw))
+        items = parsed.get("highlights") if isinstance(parsed, dict) else None
+        if isinstance(items, list):
+            cleaned = [" ".join(str(item).split()).strip() for item in items if str(item).strip()]
+            if len(cleaned) >= 3:
+                return cleaned[:3]
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        logger.warning("Failed to parse LLM innings summary JSON: %r", raw)
+
+    return fallback

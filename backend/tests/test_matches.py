@@ -45,13 +45,56 @@ async def test_list_matches_includes_live_scorecard(client: httpx.AsyncClient) -
     response = await client.get("/api/matches")
     assert response.status_code == 200, response.text
     matches = response.json()
-    assert len(matches) == 1
+    assert [m["id"] for m in matches] == [
+        "demo",
+        "eng-aus-live",
+        "ind-sl-2nd-t20i-2026",
+        "aus-eng-5th-t20i-2026",
+    ]
     demo = matches[0]
     assert demo["id"] == DEMO_MATCH_ID
+    assert demo["team_a_code"] == "IND"
+    assert demo["team_b_code"] == "AUS"
+    assert demo["status"] == "live"
     assert demo["scorecard"]["runs"] == 5
     assert demo["scorecard"]["legal_balls"] == 1
     assert demo["scorecard"]["overs"] == "0.1"
     assert demo["scorecard"]["current_over"] == 1
+
+    # Completed verified Dec 2026 matches return final_scorecard directly & reject predictions (400).
+    ind_sl = matches[2]
+    assert ind_sl["status"] == "completed"
+    assert ind_sl["match_date"] == "24 Dec 2026"
+    assert ind_sl["result_summary"] == "India won by 30 runs"
+    assert ind_sl["scorecard"]["innings_1"]["runs"] == 191
+    assert ind_sl["scorecard"]["innings_2"]["runs"] == 161
+    assert ind_sl["final_scorecard"]["player_of_the_match"] == "Ishan Kishan"
+
+    pred_closed = await client.post(
+        "/api/matches/ind-sl-2nd-t20i-2026/predictions",
+        headers=admin_headers,
+        json={"innings": 2, "over": 4, "bucket": "6-10"},
+    )
+    assert pred_closed.status_code == 400
+
+    # Ask endpoint on completed match passes final_scorecard instead of empty-balls error.
+    from unittest.mock import AsyncMock
+    from app.services import ai_service
+
+    ask_mock = AsyncMock(return_value="Ishan Kishan scored 82 off 54 balls.")
+    orig_ask = ai_service.answer_match_question
+    ai_service.answer_match_question = ask_mock
+    try:
+        ask_resp = await client.post(
+            "/api/matches/ind-sl-2nd-t20i-2026/ask",
+            json={"question": "Who scored the most runs for India?"},
+        )
+        assert ask_resp.status_code == 200
+        assert "Ishan Kishan" in ask_resp.json()["answer"]
+        passed_snap = ask_mock.call_args.args[1]
+        assert passed_snap["final_scorecard"]["innings_1"]["top_batters"][0]["runs"] == 82
+    finally:
+        ai_service.answer_match_question = orig_ask
 
 
 async def test_get_balls_since_returns_strictly_after_seq_ordered(

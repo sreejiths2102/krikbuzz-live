@@ -14,7 +14,7 @@ from app.schemas.prediction import (
     PredictionCreateRequest,
     PredictionOut,
 )
-from app.services.scoring import get_leaderboard, is_over_started
+from app.services.scoring import get_leaderboard, get_user_predictions, is_over_started
 
 router = APIRouter(prefix="/matches", tags=["predictions"])
 
@@ -36,6 +36,12 @@ async def create_prediction(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Match '{match_id}' not found",
+        )
+
+    if match.status == "completed":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Match is completed; predictions are closed",
         )
 
     if body.over > match.overs_per_innings:
@@ -69,6 +75,27 @@ async def create_prediction(
 
     await db.refresh(prediction)
     return PredictionOut.model_validate(prediction)
+
+
+@router.get(
+    "/{match_id}/predictions/me",
+    response_model=list[PredictionOut],
+)
+async def my_match_predictions(
+    match_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[PredictionOut]:
+    """Return the signed-in user's predictions and awarded points for a match."""
+    match = await db.get(Match, match_id)
+    if match is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Match '{match_id}' not found",
+        )
+
+    preds = await get_user_predictions(db, match_id, current_user.id)
+    return [PredictionOut.model_validate(pred) for pred in preds]
 
 
 @router.get("/{match_id}/leaderboard", response_model=list[LeaderboardEntry])

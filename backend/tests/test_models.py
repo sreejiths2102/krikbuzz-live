@@ -16,9 +16,23 @@ async def test_seed_creates_demo_match_and_admin_idempotently(db_session: AsyncS
     await seed_db(db_session)
 
     matches = (await db_session.execute(select(Match))).scalars().all()
-    assert len(matches) == 1
-    assert matches[0].id == DEMO_MATCH_ID
-    assert matches[0].is_demo is True
+    assert {m.id for m in matches} == {
+        "demo",
+        "eng-aus-live",
+        "ind-sl-2nd-t20i-2026",
+        "aus-eng-5th-t20i-2026",
+    }
+    demo = next(m for m in matches if m.id == DEMO_MATCH_ID)
+    assert demo.is_demo is True
+
+    # Completed verified matches MUST have zero synthetic ball rows.
+    for completed_id in ("ind-sl-2nd-t20i-2026", "aus-eng-5th-t20i-2026"):
+        ball_rows = (
+            await db_session.execute(select(Ball).where(Ball.match_id == completed_id))
+        ).scalars().all()
+        assert len(ball_rows) == 0
+        m = next(x for x in matches if x.id == completed_id)
+        assert m.final_scorecard is not None
 
     admins = (
         await db_session.execute(

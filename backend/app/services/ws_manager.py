@@ -1,4 +1,4 @@
-"""In-memory WebSocket room manager with non-blocking per-client queues."""
+"""In-memory WebSocket room manager with optional Redis Pub/Sub event bus."""
 
 import asyncio
 import logging
@@ -34,6 +34,11 @@ class ConnectionManager:
     def __init__(self, queue_maxsize: int = DEFAULT_QUEUE_MAXSIZE) -> None:
         self.queue_maxsize = queue_maxsize
         self._rooms: dict[str, set[ClientSession]] = {}
+        self._event_bus: Any | None = None
+
+    def set_event_bus(self, event_bus: Any | None) -> None:
+        """Attach or detach the optional `MatchEventBus` used for fan-out."""
+        self._event_bus = event_bus
 
     def register(
         self,
@@ -66,6 +71,10 @@ class ConnectionManager:
             return len(self._rooms.get(match_id, ()))
         return sum(len(room) for room in self._rooms.values())
 
+    def dispatch_local(self, match_id: str, payload: dict[str, Any]) -> None:
+        """Enqueue `payload` to every locally connected session in `match_id`."""
+        self._enqueue(match_id, payload)
+
     def _enqueue(self, match_id: str, message: dict[str, Any]) -> None:
         """Enqueue `message` to every session in `match_id` without blocking."""
         room = self._rooms.get(match_id)
@@ -95,7 +104,7 @@ class ConnectionManager:
         match_id: str,
         ball_payload: dict[str, Any],
     ) -> dict[str, Any]:
-        """Format and enqueue a ball delivery event to all clients in `match_id`."""
+        """Format and publish a ball delivery event to all instances serving `match_id`."""
         if "seq" not in ball_payload:
             raise ValueError("ball_payload must include an integer 'seq' field")
 
@@ -104,7 +113,10 @@ class ConnectionManager:
             "type": "ball",
             "seq": int(ball_payload["seq"]),
         }
-        self._enqueue(match_id, message)
+        if self._event_bus is not None:
+            await self._event_bus.publish(match_id, message)
+        else:
+            self.dispatch_local(match_id, message)
         return message
 
     async def broadcast_event(
@@ -112,9 +124,12 @@ class ConnectionManager:
         match_id: str,
         payload: dict[str, Any],
     ) -> dict[str, Any]:
-        """Enqueue a generic event payload (chat, leaderboard, commentary) to `match_id`."""
+        """Publish a generic event payload (chat, leaderboard, commentary) for `match_id`."""
         message = dict(payload)
-        self._enqueue(match_id, message)
+        if self._event_bus is not None:
+            await self._event_bus.publish(match_id, message)
+        else:
+            self.dispatch_local(match_id, message)
         return message
 
 

@@ -193,6 +193,16 @@ export async function submitPrediction(matchId, payload) {
 }
 
 /**
+ * Fetch the signed-in user's predictions and awarded points for a match.
+ * @param {string} matchId
+ */
+export async function getMyPredictions(matchId) {
+  return request(`/api/matches/${encodeURIComponent(matchId)}/predictions/me`, {
+    auth: true,
+  })
+}
+
+/**
  * Fetch the sorted prediction leaderboard for a match.
  * @param {string} matchId
  */

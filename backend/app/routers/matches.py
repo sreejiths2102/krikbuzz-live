@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,7 +15,7 @@ from app.models.match import Match
 from app.models.user import User
 from app.routers.ws import serialize_ball
 from app.services.cricket_engine import compute_scorecard
-from app.services.events import on_ball_persisted
+from app.services.events import get_cached_innings_summaries, on_ball_persisted
 from app.services.simulator import create_next_ball
 
 router = APIRouter(prefix="/matches", tags=["matches"])
@@ -50,12 +50,20 @@ class MatchOut(BaseModel):
     title: str
     team_a: str
     team_b: str
+    team_a_code: str = ""
+    team_b_code: str = ""
+    series_name: str = ""
+    venue: str = ""
+    match_date: str | None = None
+    result_summary: str | None = None
+    final_scorecard: dict[str, Any] | None = None
     overs_per_innings: int
     status: str
     current_innings: int
     is_demo: bool
     created_at: datetime
     scorecard: dict[str, Any]
+    innings_summaries: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class SimulateBallRequest(BaseModel):
@@ -75,13 +83,24 @@ class SimulateBallRequest(BaseModel):
     commentary: str | None = None
 
 
+def _match_sort_key(match: Match) -> tuple[int, datetime, str]:
+    """Order matches: demo live #1, other live #2, upcoming #3, completed last."""
+    if match.id == "demo":
+        priority = 0
+    elif match.status == "live":
+        priority = 1
+    elif match.status == "upcoming":
+        priority = 2
+    else:
+        priority = 3
+    return (priority, match.created_at, match.id)
+
+
 @router.get("", response_model=list[MatchOut])
 async def list_matches(db: AsyncSession = Depends(get_db)) -> list[MatchOut]:
-    """Return all matches with their live scorecard computed from stored balls."""
-    matches_result = await db.execute(
-        select(Match).order_by(Match.is_demo.desc(), Match.created_at.asc())
-    )
-    matches = list(matches_result.scalars().all())
+    """Return all matches sorted live-first ('demo' always #1) with computed scorecards."""
+    matches_result = await db.execute(select(Match))
+    matches = sorted(matches_result.scalars().all(), key=_match_sort_key)
     if not matches:
         return []
 
@@ -102,12 +121,28 @@ async def list_matches(db: AsyncSession = Depends(get_db)) -> list[MatchOut]:
             title=match.title,
             team_a=match.team_a,
             team_b=match.team_b,
+            team_a_code=match.team_a_code or "",
+            team_b_code=match.team_b_code or "",
+            series_name=match.series_name or "",
+            venue=match.venue or "",
+            match_date=match.match_date,
+            result_summary=match.result_summary,
+            final_scorecard=match.final_scorecard,
             overs_per_innings=match.overs_per_innings,
             status=match.status,
             current_innings=match.current_innings,
             is_demo=match.is_demo,
             created_at=match.created_at,
-            scorecard=compute_scorecard(balls_by_match[match.id]),
+            scorecard=(
+                match.final_scorecard
+                if match.status == "completed" and match.final_scorecard
+                else compute_scorecard(balls_by_match[match.id])
+            ),
+            innings_summaries=(
+                dict(match.innings_summaries)
+                if match.innings_summaries
+                else get_cached_innings_summaries(match.id)
+            ),
         )
         for match in matches
     ]

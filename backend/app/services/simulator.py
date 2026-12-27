@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import random
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
@@ -18,32 +19,78 @@ from app.services.cricket_engine import compute_scorecard
 logger = logging.getLogger(__name__)
 
 TEAM_A_SQUAD: tuple[str, ...] = (
-    "Rohit Sharma",
-    "Shubman Gill",
-    "Virat Kohli",
     "Suryakumar Yadav",
-    "Rishabh Pant",
+    "Abhishek Sharma",
+    "Sanju Samson",
+    "Tilak Varma",
     "Hardik Pandya",
-    "Ravindra Jadeja",
-    "Kuldeep Yadav",
+    "Rinku Singh",
     "Jasprit Bumrah",
-    "Mohammed Siraj",
     "Arshdeep Singh",
+    "Varun Chakaravarthy",
 )
 
 TEAM_B_SQUAD: tuple[str, ...] = (
-    "Travis Head",
-    "David Warner",
     "Mitchell Marsh",
-    "Steve Smith",
+    "Travis Head",
+    "Josh Inglis",
     "Glenn Maxwell",
+    "Tim David",
     "Marcus Stoinis",
-    "Alex Carey",
-    "Pat Cummins",
-    "Mitchell Starc",
     "Adam Zampa",
-    "Josh Hazlewood",
+    "Nathan Ellis",
+    "Xavier Bartlett",
 )
+
+ENG_SQUAD: tuple[str, ...] = (
+    "Harry Brook",
+    "Phil Salt",
+    "Jos Buttler",
+    "Ben Duckett",
+    "Will Jacks",
+    "Sam Curran",
+    "Jofra Archer",
+    "Adil Rashid",
+    "Luke Wood",
+)
+
+SL_SQUAD: tuple[str, ...] = (
+    "Pathum Nissanka",
+    "Kusal Mendis",
+    "Charith Asalanka",
+    "Kamindu Mendis",
+    "Wanindu Hasaranga",
+    "Dasun Shanaka",
+    "Maheesh Theekshana",
+    "Matheesha Pathirana",
+)
+
+SA_SQUAD: tuple[str, ...] = (
+    "Aiden Markram",
+    "Quinton de Kock",
+    "Reeza Hendricks",
+    "Heinrich Klaasen",
+    "David Miller",
+    "Marco Jansen",
+    "Kagiso Rabada",
+    "Anrich Nortje",
+)
+
+SQUADS_BY_CODE: dict[str, tuple[str, ...]] = {
+    "IND": TEAM_A_SQUAD,
+    "AUS": TEAM_B_SQUAD,
+    "ENG": ENG_SQUAD,
+    "SL": SL_SQUAD,
+    "SA": SA_SQUAD,
+}
+
+BOWLERS_BY_CODE: dict[str, tuple[str, ...]] = {
+    "IND": ("Hardik Pandya", "Jasprit Bumrah", "Arshdeep Singh", "Varun Chakaravarthy"),
+    "AUS": ("Marcus Stoinis", "Adam Zampa", "Nathan Ellis", "Xavier Bartlett"),
+    "ENG": ("Sam Curran", "Jofra Archer", "Adil Rashid", "Luke Wood"),
+    "SL": ("Wanindu Hasaranga", "Dasun Shanaka", "Maheesh Theekshana", "Matheesha Pathirana"),
+    "SA": ("Marco Jansen", "Kagiso Rabada", "Anrich Nortje", "Aiden Markram"),
+}
 
 _WIDE_TYPES = frozenset({"wide"})
 _NOBALL_TYPES = frozenset({"noball", "no_ball", "no-ball"})
@@ -79,11 +126,27 @@ def _normalize_extra_type(value: Any) -> str | None:
     return cleaned or None
 
 
-def _squads_for_innings(innings: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return (batting_squad, bowling_squad) for the given innings."""
+def _squads_for_match(
+    match: Match | None,
+    innings: int,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return (batting_squad, bowling_squad) based on the match's team codes."""
+    code_a = (getattr(match, "team_a_code", "") or "").strip().upper()
+    code_b = (getattr(match, "team_b_code", "") or "").strip().upper()
+    squad_a = SQUADS_BY_CODE.get(code_a, TEAM_A_SQUAD)
+    squad_b = SQUADS_BY_CODE.get(code_b, TEAM_B_SQUAD)
     if innings == 1:
-        return TEAM_A_SQUAD, TEAM_B_SQUAD
-    return TEAM_B_SQUAD, TEAM_A_SQUAD
+        return squad_a, squad_b
+    return squad_b, squad_a
+
+
+def _bowlers_for_match(match: Match | None, innings: int, fallback_squad: Sequence[str]) -> Sequence[str]:
+    code_a = (getattr(match, "team_a_code", "") or "").strip().upper()
+    code_b = (getattr(match, "team_b_code", "") or "").strip().upper()
+    bowling_code = code_b if innings == 1 else code_a
+    if bowling_code in BOWLERS_BY_CODE:
+        return BOWLERS_BY_CODE[bowling_code]
+    return fallback_squad[-4:] if len(fallback_squad) >= 4 else fallback_squad
 
 
 def _is_innings_complete(scorecard: Mapping[str, Any], overs_per_innings: int) -> bool:
@@ -107,9 +170,10 @@ def _current_striker_and_bowler(
     batting_squad: Sequence[str],
     bowling_squad: Sequence[str],
     current_over: int,
+    bowlers_pool: Sequence[str] | None = None,
 ) -> tuple[str, str]:
     """Derive current striker and bowler deterministically from innings history."""
-    bowlers = bowling_squad[-5:] if len(bowling_squad) >= 5 else bowling_squad
+    bowlers = bowlers_pool or (bowling_squad[-4:] if len(bowling_squad) >= 4 else bowling_squad)
     bowler = bowlers[(max(1, current_over) - 1) % len(bowlers)]
 
     striker = batting_squad[0]
@@ -217,12 +281,14 @@ def _resolve_next_delivery_state(
         over = int(scorecard["current_over"])
         ball_in_over = (int(scorecard["legal_balls"]) % 6) + 1
 
-    batting_squad, bowling_squad = _squads_for_innings(innings)
+    batting_squad, bowling_squad = _squads_for_match(match, innings)
+    bowlers_pool = _bowlers_for_match(match, innings, bowling_squad)
     striker, bowler = _current_striker_and_bowler(
         innings_balls=innings_balls,
         batting_squad=batting_squad,
         bowling_squad=bowling_squad,
         current_over=over,
+        bowlers_pool=bowlers_pool,
     )
 
     return generate_delivery(
@@ -289,6 +355,7 @@ async def reset_match(db: AsyncSession, match_id: str) -> Match:
     await db.execute(delete(Ball).where(Ball.match_id == match_id))
     match.status = "live"
     match.current_innings = 1
+    match.innings_summaries = None
     await db.commit()
     await db.refresh(match)
     return match
@@ -320,6 +387,7 @@ async def create_next_ball(
                 await db.execute(delete(Ball).where(Ball.match_id == match_id))
                 match.status = "live"
                 match.current_innings = 1
+                match.innings_summaries = None
                 await db.flush()
             elif custom_ball is None:
                 raise ValueError(f"Match '{match_id}' is already completed")
@@ -340,10 +408,11 @@ async def create_next_ball(
             default_innings = int(scorecard["current_innings"])
             default_over = int(scorecard["current_over"])
             default_ball_in_over = (int(scorecard["legal_balls"]) % 6) + 1
-            bat_squad, bowl_squad = _squads_for_innings(default_innings)
+            bat_squad, bowl_squad = _squads_for_match(match, default_innings)
+            bowlers_pool = _bowlers_for_match(match, default_innings, bowl_squad)
             innings_balls = [b for b in existing_balls if int(b.innings) == default_innings]
             default_batter, default_bowler = _current_striker_and_bowler(
-                innings_balls, bat_squad, bowl_squad, default_over
+                innings_balls, bat_squad, bowl_squad, default_over, bowlers_pool=bowlers_pool
             )
             base_payload: dict[str, Any] = {
                 "innings": default_innings,
@@ -417,18 +486,51 @@ class MatchSimulator:
     def __init__(
         self,
         match_id: str = "demo",
-        interval_seconds: float = 2.5,
+        interval_seconds: float = 2.8,
         session_factory: async_sessionmaker[AsyncSession] = AsyncSessionLocal,
         on_ball_saved: Callable[[Ball], Awaitable[Any]] | None = None,
         rng: random.Random | None = None,
+        *,
+        variable_pacing: bool = False,
+        min_interval_seconds: float = 12.0,
+        max_interval_seconds: float = 20.0,
+        break_extra_min_seconds: float = 8.0,
+        break_extra_max_seconds: float = 12.0,
     ) -> None:
         self.match_id = match_id
         self.interval_seconds = interval_seconds
         self.session_factory = session_factory
         self.on_ball_saved = on_ball_saved
         self._rng = rng
+        self.variable_pacing = variable_pacing
+        self.min_interval_seconds = min_interval_seconds
+        self.max_interval_seconds = max_interval_seconds
+        self.break_extra_min_seconds = break_extra_min_seconds
+        self.break_extra_max_seconds = break_extra_max_seconds
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+
+    def compute_next_delay(self, ball: Ball | None, elapsed: float) -> float:
+        """Compute sleep duration before the next delivery."""
+        if self.variable_pacing:
+            chooser = self._rng or random
+            delay = chooser.uniform(self.min_interval_seconds, self.max_interval_seconds)
+            if ball is not None:
+                extra_type = _normalize_extra_type(ball.extra_type)
+                is_legal = (
+                    False
+                    if extra_type in (_WIDE_TYPES | _NOBALL_TYPES)
+                    else bool(ball.is_legal)
+                )
+                is_over_end = is_legal and int(ball.ball_in_over) == 6
+                if is_over_end or bool(ball.is_wicket):
+                    delay += chooser.uniform(
+                        self.break_extra_min_seconds,
+                        self.break_extra_max_seconds,
+                    )
+            return delay
+
+        return max(0.2, self.interval_seconds - elapsed)
 
     @property
     def is_running(self) -> bool:
@@ -459,13 +561,24 @@ class MatchSimulator:
                 pass
 
     async def _run_loop(self) -> None:
-        logger.info(
-            "MatchSimulator started for match '%s' (interval=%.2fs)",
-            self.match_id,
-            self.interval_seconds,
-        )
+        if self.variable_pacing:
+            logger.info(
+                "MatchSimulator started for match '%s' (variable=%.1f-%.1fs, break=+%.1f-%.1fs)",
+                self.match_id,
+                self.min_interval_seconds,
+                self.max_interval_seconds,
+                self.break_extra_min_seconds,
+                self.break_extra_max_seconds,
+            )
+        else:
+            logger.info(
+                "MatchSimulator started for match '%s' (interval=%.2fs, elapsed-compensated)",
+                self.match_id,
+                self.interval_seconds,
+            )
         try:
             while not self._stop_event.is_set():
+                cycle_started = time.monotonic()
                 try:
                     async with self.session_factory() as db:
                         ball = await create_next_ball(
@@ -500,10 +613,12 @@ class MatchSimulator:
                             ball.seq,
                         )
 
+                elapsed = time.monotonic() - cycle_started
+                sleep_for = self.compute_next_delay(ball, elapsed)
                 try:
                     await asyncio.wait_for(
                         self._stop_event.wait(),
-                        timeout=self.interval_seconds,
+                        timeout=sleep_for,
                     )
                 except TimeoutError:
                     pass

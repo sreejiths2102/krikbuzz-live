@@ -109,7 +109,37 @@ async def is_over_complete(
         if total_wickets >= 10:
             return True
 
+    # Handle mid-over run chase in innings 2 (match ends before 6th legal ball).
+    if innings == 2:
+        match = await db.get(Match, match_id)
+        if match is not None and match.status == "completed":
+            later_ball = await db.execute(
+                select(Ball.id)
+                .where(
+                    Ball.match_id == match_id,
+                    Ball.innings == innings,
+                    Ball.over > over,
+                )
+                .limit(1)
+            )
+            if later_ball.scalar_one_or_none() is None:
+                return True
+
     return False
+
+
+async def get_user_predictions(
+    db: AsyncSession,
+    match_id: str,
+    user_id: str,
+) -> list[Prediction]:
+    """Return all predictions made by `user_id` for `match_id`, newest over first."""
+    result = await db.execute(
+        select(Prediction)
+        .where(Prediction.match_id == match_id, Prediction.user_id == user_id)
+        .order_by(Prediction.innings.desc(), Prediction.over.desc())
+    )
+    return list(result.scalars().all())
 
 
 async def get_leaderboard(

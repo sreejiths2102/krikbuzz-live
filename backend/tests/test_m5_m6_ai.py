@@ -101,7 +101,8 @@ async def test_ai_commentary_is_non_blocking_and_persists(
     test_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch,
 ) -> None:
-    monkeypatch.delenv("DISABLE_AI_COMMENTARY", raising=False)
+    monkeypatch.setenv("DISABLE_AI_COMMENTARY", "0")
+    monkeypatch.setattr(events.settings, "disable_ai_commentary", False)
     monkeypatch.setattr(db_session, "AsyncSessionLocal", test_session_factory)
 
     expected_line = "Boom! Driven cleanly through extra cover for four."
@@ -216,3 +217,33 @@ async def test_ask_the_match_passes_exact_snapshot_and_refuses_out_of_scope(
     assert "don't have enough data" in answer_text
     llm_mock.assert_awaited_once()
     assert llm_mock.call_args.kwargs["temperature"] == 0.0
+
+
+async def test_ask_fallback_answers_grounded_when_llm_unavailable(
+    client: httpx.AsyncClient,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(ai_service, "_call_llm", AsyncMock(return_value=None))
+
+    top_resp = await client.post(
+        "/api/matches/aus-eng-5th-t20i-2026/ask",
+        json={"question": "Who is the top scorer?"},
+    )
+    assert top_resp.status_code == 200, top_resp.text
+    assert "Mitchell Marsh" in top_resp.json()["answer"]
+    assert "105" in top_resp.json()["answer"]
+
+    bowl_resp = await client.post(
+        "/api/matches/aus-eng-5th-t20i-2026/ask",
+        json={"question": "Who has the best bowling figures?"},
+    )
+    assert bowl_resp.status_code == 200, bowl_resp.text
+    assert "Joel Davies" in bowl_resp.json()["answer"]
+    assert "3/12" in bowl_resp.json()["answer"]
+
+    weather_resp = await client.post(
+        "/api/matches/aus-eng-5th-t20i-2026/ask",
+        json={"question": "What was the weather in Canberra?"},
+    )
+    assert weather_resp.status_code == 200, weather_resp.text
+    assert "don't have enough data" in weather_resp.json()["answer"].lower()

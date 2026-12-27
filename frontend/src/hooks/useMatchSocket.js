@@ -7,11 +7,51 @@ import {
 } from '../api/client'
 
 const LAST_SEQ_PREFIX = 'krikbuzz_last_seq_'
+const OFFLINE_CACHE_PREFIX = 'krikbuzz_offline_cache_'
+const OFFLINE_RECENT_BALLS_LIMIT = 12
 const MIN_BACKOFF_MS = 1000
 const MAX_BACKOFF_MS = 10000
 
 function getLastSeqKey(matchId) {
   return `${LAST_SEQ_PREFIX}${matchId}`
+}
+
+function getOfflineCacheKey(matchId) {
+  return `${OFFLINE_CACHE_PREFIX}${matchId}`
+}
+
+function readOfflineCache(matchId) {
+  try {
+    const raw = window.localStorage.getItem(getOfflineCacheKey(matchId))
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return null
+    return {
+      match: parsed.match ?? null,
+      scorecard: parsed.scorecard ?? null,
+      balls: Array.isArray(parsed.balls) ? parsed.balls : [],
+      savedAt: parsed.savedAt ?? null,
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeOfflineCache(matchId, { match, scorecard, balls }) {
+  try {
+    const recentBalls = Array.isArray(balls) ? balls.slice(-OFFLINE_RECENT_BALLS_LIMIT) : []
+    window.localStorage.setItem(
+      getOfflineCacheKey(matchId),
+      JSON.stringify({
+        match: match ?? null,
+        scorecard: scorecard ?? null,
+        balls: recentBalls,
+        savedAt: new Date().toISOString(),
+      }),
+    )
+  } catch {
+    // Ignore storage quota/privacy errors.
+  }
 }
 
 function readStoredSeq(matchId) {
@@ -90,25 +130,46 @@ function mergeBallsSorted(existing, incomingList, pendingCommentary) {
  * Manage initial REST hydration, live WebSocket streaming, gap-free reconnect
  * replay, and state synchronization for a single cricket match.
  *
+ * When `matchStatus === "completed"` (or the hydrated match is completed),
+ * opening a WebSocket is skipped cleanly.
+ *
  * @param {string} matchId
+ * @param {string | null} [matchStatus=null]
  */
-export function useMatchSocket(matchId) {
+export function useMatchSocket(matchId, matchStatus = null) {
   const [match, setMatch] = useState(null)
   const [balls, setBalls] = useState([])
   const [scorecard, setScorecard] = useState(null)
   const [leaderboard, setLeaderboard] = useState([])
   const [chatMessages, setChatMessages] = useState([])
+  const [inningsSummaries, setInningsSummaries] = useState({})
   const [connectionStatus, setConnectionStatus] = useState('connecting')
+  const [isUsingCache, setIsUsingCache] = useState(false)
   const [lastSeq, setLastSeq] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
 
+  const matchRef = useRef(null)
   const lastSeqRef = useRef(0)
   const pendingCommentaryRef = useRef(new Map())
   const wsRef = useRef(null)
   const reconnectTimerRef = useRef(null)
   const retryAttemptRef = useRef(0)
   const disposedRef = useRef(false)
+
+  useEffect(() => {
+    matchRef.current = match
+  }, [match])
+
+  // Persist scorecard + last 12 balls for offline PWA viewing.
+  useEffect(() => {
+    if (!matchId || (!scorecard && balls.length === 0)) return
+    writeOfflineCache(matchId, {
+      match: matchRef.current,
+      scorecard,
+      balls,
+    })
+  }, [matchId, match, scorecard, balls])
 
   const syncLastSeq = useCallback(
     (seq) => {
@@ -145,9 +206,22 @@ export function useMatchSocket(matchId) {
     disposedRef.current = false
     retryAttemptRef.current = 0
     pendingCommentaryRef.current = new Map()
+    setMatch(null)
+    setBalls([])
+    setScorecard(null)
+    setLeaderboard([])
+    setChatMessages([])
+    setInningsSummaries({})
+    setIsUsingCache(false)
     setLoading(true)
     setError(null)
-    setConnectionStatus(navigator.onLine ? 'connecting' : 'offline')
+    setConnectionStatus(
+      matchStatus === 'completed'
+        ? 'completed'
+        : navigator.onLine
+          ? 'connecting'
+          : 'offline',
+    )
 
     const clearReconnectTimer = () => {
       if (reconnectTimerRef.current !== null) {
@@ -187,6 +261,7 @@ export function useMatchSocket(matchId) {
           // Handle demo match looping cleanly back to seq 1.
           if (seq === 1 && lastSeqRef.current > 1) {
             pendingCommentaryRef.current.clear()
+            setInningsSummaries({})
             setBalls(mergeBallsSorted([], [msg], pendingCommentaryRef.current))
             syncLastSeq(1)
           } else {
@@ -239,6 +314,16 @@ export function useMatchSocket(matchId) {
           break
         }
 
+        case 'innings_summary': {
+          const inningsNum = Number(msg.innings)
+          if (!Number.isFinite(inningsNum) || !Array.isArray(msg.highlights)) return
+          setInningsSummaries((prev) => ({
+            ...prev,
+            [String(inningsNum)]: msg.highlights.slice(0, 3),
+          }))
+          break
+        }
+
         default:
           break
       }
@@ -287,6 +372,7 @@ export function useMatchSocket(matchId) {
       socket.onopen = () => {
         if (disposedRef.current || wsRef.current !== socket) return
         retryAttemptRef.current = 0
+        setIsUsingCache(false)
         setConnectionStatus('live')
       }
 
@@ -322,8 +408,31 @@ export function useMatchSocket(matchId) {
     window.addEventListener('online', handleOnline)
     window.addEventListener('offline', handleOffline)
 
+    const applyOfflineCacheFallback = (cached) => {
+      if (!cached) return false
+      const cachedBalls = mergeBallsSorted([], cached.balls, pendingCommentaryRef.current)
+      setMatch(cached.match)
+      setScorecard(cached.scorecard)
+      setBalls(cachedBalls)
+      setIsUsingCache(true)
+      setConnectionStatus('offline')
+      setError(null)
+      const maxCachedSeq = cachedBalls.length > 0 ? cachedBalls[cachedBalls.length - 1].seq : 0
+      syncLastSeq(maxCachedSeq)
+      return true
+    }
+
     const hydrateAndConnect = async () => {
       const savedSeq = readStoredSeq(matchId)
+      const cached = readOfflineCache(matchId)
+
+      if (!navigator.onLine && cached) {
+        applyOfflineCacheFallback(cached)
+        setLoading(false)
+        return
+      }
+
+      let resolvedCompleted = matchStatus === 'completed'
       try {
         const [matchesRes, ballsRes, leaderboardRes, chatRes] = await Promise.all([
           getMatches(),
@@ -339,8 +448,15 @@ export function useMatchSocket(matchId) {
         if (!foundMatch) {
           setError(`Match "${matchId}" was not found.`)
         }
+        resolvedCompleted = resolvedCompleted || foundMatch?.status === 'completed'
         setMatch(foundMatch)
         setScorecard(foundMatch?.scorecard ?? null)
+        setIsUsingCache(false)
+        setInningsSummaries(
+          foundMatch?.innings_summaries && typeof foundMatch.innings_summaries === 'object'
+            ? foundMatch.innings_summaries
+            : {},
+        )
 
         const initialBalls = mergeBallsSorted(
           [],
@@ -359,14 +475,22 @@ export function useMatchSocket(matchId) {
         setLeaderboard(Array.isArray(leaderboardRes) ? leaderboardRes : [])
         setChatMessages(Array.isArray(chatRes) ? chatRes : [])
         setError(foundMatch ? null : `Match "${matchId}" was not found.`)
+        if (resolvedCompleted) {
+          setConnectionStatus('completed')
+        }
       } catch (err) {
         if (disposedRef.current) return
+        if (applyOfflineCacheFallback(cached)) {
+          return
+        }
         setError(err?.message || 'Failed to load match data.')
         syncLastSeq(savedSeq)
       } finally {
         if (!disposedRef.current) {
           setLoading(false)
-          connectSocket()
+          if (!resolvedCompleted && navigator.onLine) {
+            connectSocket()
+          }
         }
       }
     }
@@ -380,7 +504,7 @@ export function useMatchSocket(matchId) {
       window.removeEventListener('online', handleOnline)
       window.removeEventListener('offline', handleOffline)
     }
-  }, [matchId, refreshMatchSummary, syncLastSeq])
+  }, [matchId, matchStatus, refreshMatchSummary, syncLastSeq])
 
   return {
     match,
@@ -388,7 +512,9 @@ export function useMatchSocket(matchId) {
     scorecard,
     leaderboard,
     chatMessages,
+    inningsSummaries,
     connectionStatus,
+    isUsingCache,
     loading,
     error,
     lastSeq,
